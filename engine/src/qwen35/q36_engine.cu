@@ -2481,12 +2481,21 @@ struct Engine {
                              tag.c_str(), i, n, (double) ha[i], (double) hb[i], *(unsigned*) &ha[i], *(unsigned*) &hb[i]);
         }
     }
+    /// Whether this matrix really sits on the packed decode kernel now: a small card gives the copies back
+    /// (give_back_packed), and the STRATA_Q8_PACKED flag alone still says yes then, which keeps the kernels below off
+    /// for nothing.
+    bool q8_on_packed(const Mat& w) {
+        const int8_t* qs = nullptr;
+        const void* dh = nullptr;
+        int ni = 0, no = 0;
+        return K::native_q8_0_packed_lookup(w.d, &qs, &dh, &ni, &no);
+    }
     /// A Q8_0 matrix that is not on the packed decode kernel (the shared expert, attention k / v: fewer than 2048
     /// rows) for T <= 8 columns: one warp per row (q36k::k_q8_rows) in place of the 4-warp block of
     /// native_small_mmvq_kernel; the same bits.
     bool q8_small(const Mat& w, const void* q, float* out, int T) {
         if (!fast_k || w.type != 8 || T < 1 || T > 8 || w.n_in % 32 != 0) return false;
-        if (K::native_q8_0_packed_eligible(w.n_in, w.n_out) && K::native_q8_0_packed_enabled()) return false;
+        if (q8_on_packed(w)) return false;
         const int nb = w.n_in / 32;
         if (nb > 64) return false;
         const void* wp = w.d;
@@ -2589,7 +2598,7 @@ struct Engine {
         const Mat &a = L.sh_gate, &b = L.sh_up;
         if (!fast_k || T < 1 || T > 4 || a.type != 8 || b.type != 8 || a.n_in != b.n_in || a.n_out != FS || b.n_out != FS ||
             a.n_in % 32 != 0 || a.n_in / 32 > 64 || a.n_in / 32 <= 32 || FS % 32 != 0 ||
-            (K::native_q8_0_packed_eligible(a.n_in, a.n_out) && K::native_q8_0_packed_enabled()))
+            (q8_on_packed(a) || q8_on_packed(b)))
             return false;
         const int nb = a.n_in / 32;
         const dim3 grid((unsigned) (FS / 32));
@@ -4304,6 +4313,23 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
     return true;
 }
 
+/// The packed Q8_0 decode copies given back: a second copy of every dense Q8_0 matrix, only there so the decode MMVQ
+/// reads a flat qs / d plane.  Without it the decode reads the GGUF layout, bitwise the same outputs, a little slower.
+/// Returns the bytes given back.  The graphs are not touched: a caller that starts after the first step calls
+/// Engine::reset_graphs itself.
+static size_t give_back_packed(Model& m) {
+    if (m.packed.empty()) return 0;
+    CK(cudaDeviceSynchronize());
+    size_t bytes = 0;
+    for (const auto& pk : m.packed) {
+        K::native_q8_0_packed_unregister(std::get<0>(pk));
+        CK(cudaFree(std::get<1>(pk)));
+        bytes += std::get<2>(pk);
+    }
+    m.packed.clear();
+    return bytes;
+}
+
 bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots, std::string& err) {
     // --peer-device: the second card's tier opens further down, once card 0's slots are known (the split rule puts
     // card 0 first), and before the host arena registers its pages.
@@ -4345,12 +4371,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (slots <= 0 && vram_gib < 0 && total > budget && packed_bytes > 0 &&
         (total <= budget + packed_bytes || (mtp_cpu_ok && main_need <= budget + packed_bytes + slack)) &&
         std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr) {
-        CK(cudaDeviceSynchronize());
-        for (const auto& pk : m.packed) {
-            K::native_q8_0_packed_unregister(std::get<0>(pk));
-            CK(cudaFree(std::get<1>(pk)));
-        }
-        m.packed.clear();
+        packed_bytes = give_back_packed(m);
         E.reset_graphs();
         CK(cudaMemGetInfo(&fr, &tot));
         std::fprintf(stderr, "strata-q36: the packed Q8_0 decode copies (%.2f GiB) given back so that every routed "
@@ -4416,6 +4437,22 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     E.mtp_graph = false;                      // the MTP block's layer is hybrid either way
     E.hybrid_t = std::max(1, std::min(hybrid_t, E.use_mmq ? E.tmax : E.tmax));
     if (!E.use_pf) E.hybrid_t = E.tmax;   // no streamed prompt path: every batch on slots + the pool
+    // The hybrid mode on a card that is tight: the packed decode copies are worth more as expert slots than as the
+    // faster decode kernel (1.8 GiB is 20 slots a layer on UD-Q4_K_XL, and a slot is a whole expert read off the card
+    // instead of over PCIe).  Given back when they buy at least one more slot a layer.  STRATA_Q36_KEEP_PACKED=1 keeps
+    // them.  main() already asks this question before the start, so this only fires when the room changed after it.
+    if (!mtp_only && slots <= 0 && vram_gib < 0 && per_slot > 0 && packed_bytes > 0 && fr < ((size_t) 3 << 30) &&
+        std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr &&
+        (budget2 + packed_bytes) / per_slot > budget2 / per_slot) {
+        packed_bytes = give_back_packed(m);
+        E.reset_graphs();
+        CK(cudaMemGetInfo(&fr, &tot));
+        budget2 = fr > reserve ? fr - reserve : 0;
+        std::fprintf(stderr, "strata-q36: the packed Q8_0 decode copies (%.2f GiB) given back for the expert slots: the "
+                     "hybrid mode has more room for experts than for the faster decode kernel.  The decode reads the "
+                     "GGUF layout then, bitwise the same outputs, a little slower (STRATA_Q36_KEEP_PACKED=1 keeps them)\n",
+                     (double) packed_bytes / (1 << 30));
+    }
     // the slot count and the VRAM need (hybrid_fit.hpp); when the staging pair of the streamed prompt path does not fit the card, the plan without it (#5533)
     strata::qwen35::HybridIn hin;
     hin.fr = fr;
@@ -5552,6 +5589,32 @@ int strata::qwen35::run(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
+    }
+    // The packed Q8_0 decode copies are a second copy of every dense Q8_0 matrix (1.8 GiB on UD-Q4_K_XL), only there so
+    // the decode MMVQ reads a flat qs / d plane.  place_experts gives them back when that lets every routed expert fit;
+    // on a card that cannot hold the experts either way they are worth more as expert slots, and holding them through
+    // the start is what makes the K / V cache fail: the prompt chunk, the scores buffer, the sessions and the slots all
+    // read the free VRAM here, so the choice is made before any of them.  STRATA_Q36_KEEP_PACKED=1 keeps them.
+    if (!m.packed.empty() && expert_slots <= 0 && expert_vram < 0 &&
+        std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr) {
+        size_t fr = 0, tot = 0, packed = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        for (const auto& pk : m.packed) packed += std::get<2>(pk);
+        size_t n_attn = m.has_mtp ? 1 : 0, n_gdn = 0;
+        for (const Layer& L : m.layers) (L.attn ? n_attn : n_gdn) += 1;
+        const size_t kv_tok_1 = kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
+        const size_t state = (size_t) m.g.ssm_v_heads * m.g.ssm_state_size * m.g.ssm_state_size * 4 * n_gdn;
+        const size_t shared = (size_t) m.g.n_head_kv * m.g.head_dim * 2 * 2;   // the fp16 K / V copies
+        const size_t sess_need = ((size_t) ctx * (kv_tok_1 + shared) + state) * (size_t) std::max(1, batch);
+        const size_t buf_need = (size_t) 512 << 20;   // the engine's buffers at a small chunk and the reserve
+        if (fr < sess_need + buf_need && fr + packed >= sess_need) {
+            const size_t freed = give_back_packed(m);
+            std::fprintf(stderr, "strata-q36: the packed Q8_0 decode copies (%.2f GiB) given back before the start: this "
+                         "card cannot hold them and the conversation (%.2f GiB needed for the context and the engine's "
+                         "buffers).  The decode reads the GGUF layout then, bitwise the same outputs, a little slower "
+                         "(STRATA_Q36_KEEP_PACKED=1 keeps them, STRATA_Q8_PACKED=0 never makes them)\n",
+                         (double) freed / (1 << 30), (double) (sess_need + buf_need) / (1 << 30));
+        }
     }
     Engine E;
     E.kv_mode = kv_mode;
