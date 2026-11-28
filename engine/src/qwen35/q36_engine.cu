@@ -91,6 +91,14 @@ namespace FQ = strata::prefill::fused_q36;      // the fused kernels for Qwen3.6
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
+/// A STRATA_Q36_* switch: on when the variable is set to anything but "0" or empty.  The engine used to ask only
+/// whether the name was set at all, so "STRATA_Q36_KEEP_PACKED=0" meant keep them, the opposite of what it reads like:
+/// a 6 GiB start written that way kept the packed Q8_0 copies and died in the K / V allocation.
+inline bool env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+}
+
 constexpr int kThreads = 256;
 // ---- --kv: the width of the K / V cache.  fp32 is the engine's own (the default, byte-identical); fp16 halves it;
 // fp8 (int8) quarters it with one float scale per (KV head, cell); fp4 (q4_0) gives 4-bit values in 32-value blocks
@@ -1973,7 +1981,7 @@ struct Engine {
         // STRATA_Q36_MEM_DEBUG=1: where the card goes before the sessions are allocated.  The engine's own line accounts
         // for the weights ("4.40 GiB on the GPU") and nothing else, and a small card's start ended in a bare cudaMalloc.
         auto mem_dbg = [&](const char* where) {
-            if (std::getenv("STRATA_Q36_MEM_DEBUG") == nullptr) return;
+            if (!env_on("STRATA_Q36_MEM_DEBUG")) return;
             size_t f = 0, t = 0;
             if (cudaMemGetInfo(&f, &t) == cudaSuccess)
                 std::fprintf(stderr, "strata-q36: mem: %s: %.2f GiB free of %.2f\n", where,
@@ -2191,7 +2199,7 @@ struct Engine {
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
-            if (n_sess == 1 && std::getenv("STRATA_Q36_MEM_DEBUG") != nullptr)
+            if (n_sess == 1 && env_on("STRATA_Q36_MEM_DEBUG"))
                 std::fprintf(stderr, "strata-q36: mem: one session at %d cells needs %.2f GiB (K / V %.2f GiB + state "
                              "%.2f GiB); %.2f GiB free before it\n", ctx, (double) per / (double) (1 << 30),
                              (double) ((double) kv_tok_1 * (double) ctx / (double) (1 << 30)),
@@ -4367,10 +4375,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     const size_t att_extra = E.kAttScoreFloats > ((size_t) 16 << 20)      // what shrinking the scores buffer to its
                              ? (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0;   // 16 M float floor gives back
     const size_t slack = ((size_t) 512 << 20) + att_extra;   // reserve + scores
-    const bool mtp_cpu_ok = m.has_mtp && std::getenv("STRATA_Q36_NO_MTP_CPU") == nullptr;
+    const bool mtp_cpu_ok = m.has_mtp && !env_on("STRATA_Q36_NO_MTP_CPU");
     if (slots <= 0 && vram_gib < 0 && total > budget && packed_bytes > 0 &&
         (total <= budget + packed_bytes || (mtp_cpu_ok && main_need <= budget + packed_bytes + slack)) &&
-        std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr) {
+        !env_on("STRATA_Q36_KEEP_PACKED")) {
         packed_bytes = give_back_packed(m);
         E.reset_graphs();
         CK(cudaMemGetInfo(&fr, &tot));
@@ -4387,7 +4395,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     size_t total_main = 0;
     for (Layer& L : m.layers) total_main += L.stride * (size_t) ne + kMmqTail;
     bool mtp_only = false;
-    if (slots <= 0 && vram_gib < 0 && m.has_mtp && total > budget2 && std::getenv("STRATA_Q36_NO_MTP_CPU") == nullptr) {
+    if (slots <= 0 && vram_gib < 0 && m.has_mtp && total > budget2 && !env_on("STRATA_Q36_NO_MTP_CPU")) {
         const size_t att_save = att_extra;   // att_s (4 B) + att_p16 (2 B), above the 16 M float floor
         const size_t small_reserve = (size_t) 256 << 20;
         const size_t room = fr + att_save > small_reserve ? fr + att_save - small_reserve : 0;
@@ -4442,7 +4450,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // instead of over PCIe).  Given back when they buy at least one more slot a layer.  STRATA_Q36_KEEP_PACKED=1 keeps
     // them.  main() already asks this question before the start, so this only fires when the room changed after it.
     if (!mtp_only && slots <= 0 && vram_gib < 0 && per_slot > 0 && packed_bytes > 0 && fr < ((size_t) 3 << 30) &&
-        std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr &&
+        !env_on("STRATA_Q36_KEEP_PACKED") &&
         (budget2 + packed_bytes) / per_slot > budget2 / per_slot) {
         packed_bytes = give_back_packed(m);
         E.reset_graphs();
@@ -4466,7 +4474,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // STRATA_Q36_NO_STAGING=1: the stream is off from the start and its staging pair's room goes to the expert slots.
     // hybrid_plan keeps the pair whenever it fits, and on a small card it fits while leaving no slot a layer at all
     // (64K on 6 GiB: the pair needs 0.89 GiB of a 0.98 GiB budget, 0 slots, while dropping it buys 9 slots a layer).
-    if (hin.streamed && std::getenv("STRATA_Q36_NO_STAGING") != nullptr) {
+    if (hin.streamed && env_on("STRATA_Q36_NO_STAGING")) {
         hin.streamed = false;
         E.use_pf = false;
         E.hybrid_t = E.tmax;
@@ -4474,8 +4482,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      "buffers (%.2f GiB) go to the expert slots instead (slower prompts, more experts on the card)\n",
                      (double) hin.staging_full / (1 << 30));
     }
-    hin.allow_drop = std::getenv("STRATA_Q36_KEEP_STAGING") == nullptr;   // =1: the old plan, no fallback
-    hin.single_stage = std::getenv("STRATA_Q36_SINGLE_STAGE") != nullptr; // =1: one staging buffer before no stream at all
+    hin.allow_drop = !env_on("STRATA_Q36_KEEP_STAGING");   // =1: the old plan, no fallback
+    hin.single_stage = env_on("STRATA_Q36_SINGLE_STAGE");  // =1: one staging buffer before no stream at all
     hin.ne = ne;
     hin.slots_forced = slots;
     hin.mtp_only = mtp_only;
@@ -5607,7 +5615,7 @@ int strata::qwen35::run(int argc, char** argv) {
     // the start is what makes the K / V cache fail: the prompt chunk, the scores buffer, the sessions and the slots all
     // read the free VRAM here, so the choice is made before any of them.  STRATA_Q36_KEEP_PACKED=1 keeps them.
     if (!m.packed.empty() && expert_slots <= 0 && expert_vram < 0 &&
-        std::getenv("STRATA_Q36_KEEP_PACKED") == nullptr) {
+        !env_on("STRATA_Q36_KEEP_PACKED")) {
         size_t fr = 0, tot = 0, packed = 0;
         CK(cudaMemGetInfo(&fr, &tot));
         for (const auto& pk : m.packed) packed += std::get<2>(pk);
@@ -5680,7 +5688,7 @@ int strata::qwen35::run(int argc, char** argv) {
             chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : fr_gib >= 1.5 ? 512 : 256;
         }
         if (const char* cv = std::getenv("STRATA_Q36_CHUNK")) chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
-        if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
+        if (env_on("STRATA_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
