@@ -4463,6 +4463,17 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     hin.outputs = (size_t) E.tmax * (size_t) m.top_k * (size_t) g.n_embd * 4 + (size_t) E.tmax * (size_t) m.top_k * 4;
     hin.staging_full = 2 * (max_layer + kMmqTail);
     hin.streamed = E.use_pf && E.main_hybrid;
+    // STRATA_Q36_NO_STAGING=1: the stream is off from the start and its staging pair's room goes to the expert slots.
+    // hybrid_plan keeps the pair whenever it fits, and on a small card it fits while leaving no slot a layer at all
+    // (64K on 6 GiB: the pair needs 0.89 GiB of a 0.98 GiB budget, 0 slots, while dropping it buys 9 slots a layer).
+    if (hin.streamed && std::getenv("STRATA_Q36_NO_STAGING") != nullptr) {
+        hin.streamed = false;
+        E.use_pf = false;
+        E.hybrid_t = E.tmax;
+        std::fprintf(stderr, "strata-q36: STRATA_Q36_NO_STAGING=1: the streamed prompt path is off, its two staging "
+                     "buffers (%.2f GiB) go to the expert slots instead (slower prompts, more experts on the card)\n",
+                     (double) hin.staging_full / (1 << 30));
+    }
     hin.allow_drop = std::getenv("STRATA_Q36_KEEP_STAGING") == nullptr;   // =1: the old plan, no fallback
     hin.single_stage = std::getenv("STRATA_Q36_SINGLE_STAGE") != nullptr; // =1: one staging buffer before no stream at all
     hin.ne = ne;
