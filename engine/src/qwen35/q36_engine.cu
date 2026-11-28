@@ -815,38 +815,40 @@ __global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss,
     if (!miss[e]) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) parts[(size_t) e * n + i] = cpu[(size_t) e * n + i];
 }
-/// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (cache rows ctx apart) into compact
-/// [kvh][P][HD] halves.  grid1(HKV * P * HD).
-__global__ void k_kv_f16(const float* kc, const float* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV) {
+/// The prompt attention's FP16 operands: cells [w0, w0 + P) of each KV head's K / V (cache rows ctx apart) into
+/// compact [kvh][P][HD] halves.  grid1(HKV * P * HD).  w0 = 0 is the whole prefix from cell 0 (the default path,
+/// byte-identical); STRATA_Q36_ATT_WINDOW passes one window at a time into the same buffers, P cells deep.
+__global__ void k_kv_f16(const float* kc, const float* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV,
+                         int w0 = 0) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) HKV * P * HD) return;
     const int64_t per = (int64_t) P * HD;
     const int64_t kvh = i / per, rest = i % per;
-    const size_t src = (size_t) kvh * ctx * HD + rest;
+    const size_t src = (size_t) kvh * ctx * HD + ((size_t) w0 * HD) + rest;
     k16[i] = __float2half(kc[src]);
     v16[i] = __float2half(vc[src]);
 }
 /// k_kv_f16's source with the cache in INT8 (--kv int8): compact [kvh][P][HD] halves, dequantised on the way (the
 /// prompt attention keeps its FP16 operands, so only this copy knows the width).
 __global__ void k_kv_i8_f16(const int8_t* kc, const int8_t* vc, const float* ksc, const float* vsc, __half* k16,
-                            __half* v16, int ctx, int P, int HD, int HKV) {
+                            __half* v16, int ctx, int P, int HD, int HKV, int w0 = 0) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) HKV * P * HD) return;
     const int64_t per = (int64_t) P * HD;
     const int64_t kvh = i / per, rest = i % per;
-    const size_t src = (size_t) kvh * ctx * HD + rest;
-    const size_t sl = (size_t) kvh * ctx + (size_t) (rest / HD);
+    const size_t src = (size_t) kvh * ctx * HD + ((size_t) w0 * HD) + rest;
+    const size_t sl = (size_t) kvh * ctx + (size_t) (w0 + rest / HD);
     k16[i] = __float2half((float) kc[src] * ksc[sl]);
     v16[i] = __float2half((float) vc[src] * vsc[sl]);
 }
 /// k_kv_f16's source with the cache in 4 bits (--kv fp4): compact [kvh][P][HD] halves, dequantised on the way.
 __global__ void k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc, __half* k16,
-                            __half* v16, int ctx, int P, int HD, int HKV) {
+                            __half* v16, int ctx, int P, int HD, int HKV, int w0 = 0) {
     // one block per (KV head, cell): the codes are dequantised into shared, rotated back out of the Hadamard basis
     // the store put them in, and written out.  The prompt path's GEMMs then see plain unrotated operands.
     __shared__ float kb[256], vb[256];
     if (HD != 256) return;                       // the rotation is 256 points (the q36 geometry's head_dim)
-    const int cell = (int) (blockIdx.x % P), kvh = (int) (blockIdx.x / P);
+    const int cell = (int) (blockIdx.x % P) + w0, kvh = (int) (blockIdx.x / P);
     const int d = (int) threadIdx.x;
     const size_t src = ((size_t) kvh * ctx + (size_t) cell) * (size_t) HD;
     const int kby = (int) (unsigned char) kc[src / 2 + (size_t) (d >> 1)];
@@ -879,6 +881,50 @@ __global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int
     sum = block_sum(sum, sh);
     const float inv = 1.0f / sum;
     for (int p = threadIdx.x; p < P; p += blockDim.x) out[p] = __float2half(p < n ? expf(row[p] * scale - mx) * inv : 0.f);
+}
+/// The windowed prompt attention (STRATA_Q36_ATT_WINDOW) starts every chunk's rows at zero with an empty softmax: the
+/// accumulator's rows, the running maximum at -inf and the running denominator at 0.  grid (T, H), block HD.
+__global__ void k_att_reset(float* acc, float* mrun, float* lrun, int H, int HD) {
+    const int r = (int) blockIdx.x * H + (int) blockIdx.y;
+    acc[(size_t) r * HD + threadIdx.x] = 0.f;
+    if (threadIdx.x == 0) { mrun[r] = -INFINITY; lrun[r] = 0.f; }
+}
+/// The window's causal softmax folded into the running one: row (h, t) of S (ld floats, nw cells, the window's cells
+/// w0 .. w0 + nw - 1) becomes FP16 exp(s * scale - m) over the cells the row sees ([w0, min(w0 + nw, pos0 + t + 1)))
+/// and 0 past them.  Before the new part is added, the accumulator's row (acc, HD wide, H * HD to the next row) is
+/// scaled by exp(m_old - m) so the earlier windows keep their weight, and the running denominator becomes
+/// l * exp(m_old - m) + the new part's sum.  The same online rule as k_attn_merge's chunks; the probabilities are
+/// rounded at the running scale, so the text is not bitwise the whole-context softmax's.  grid (nt, H), block 256.
+__global__ void k_attn_window16(const float* S, __half* S16, float* acc, float* mrun, float* lrun,
+                                int ld, int nt, int nw, int w0, int pos0, int H, int HD, float scale) {
+    __shared__ float sh[kThreads];
+    const int t = blockIdx.x, h = blockIdx.y, r = t * H + h;
+    const float* row = S + ((size_t) h * nt + t) * ld;
+    __half* out = S16 + ((size_t) h * nt + t) * ld;
+    const int n = min(nw, pos0 + t + 1 - w0);           // the window's cells this row can see (0: none yet)
+    float mx = -INFINITY;
+    for (int p = threadIdx.x; p < n; p += blockDim.x) mx = fmaxf(mx, row[p] * scale);
+    mx = block_max(mx, sh);
+    const float m_old = mrun[r];
+    const float m_new = fmaxf(m_old, mx);
+    const bool any = m_new != -INFINITY;
+    const float keep = any && m_old != -INFINITY ? expf(m_old - m_new) : 0.f;   // the first window's rows are empty
+    float sum = 0.f;
+    for (int p = threadIdx.x; p < n; p += blockDim.x) sum += any ? expf(row[p] * scale - m_new) : 0.f;
+    sum = block_sum(sum, sh);
+    for (int p = threadIdx.x; p < nw; p += blockDim.x)
+        out[p] = __float2half(p < n && any ? expf(row[p] * scale - m_new) : 0.f);
+    float* arow = acc + (size_t) r * HD;
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) arow[d] *= keep;
+    if (threadIdx.x == 0) { mrun[r] = m_new; lrun[r] = lrun[r] * keep + sum; }
+}
+/// The windowed prompt attention's last step: every row divided by its running denominator, times sigmoid(gate) (the
+/// attention output gate), as k_attn_merge ends its chunks.  grid (T * H), block HD.
+__global__ void k_att_norm_gate(float* att, const float* gate, const float* lrun, int HD) {
+    const int r = blockIdx.x, d = threadIdx.x;
+    const size_t i = (size_t) r * HD + d;
+    const float inv = lrun[r] > 0.f ? 1.0f / lrun[r] : 0.f;
+    att[i] = att[i] * inv * sigm(gate[i]);
 }
 /// att *= sigmoid(gate) (the attention output gate), n values.
 __global__ void k_gate_mul(float* att, const float* gate, int64_t n) {
@@ -1664,6 +1710,8 @@ struct Engine {
     float* sk_part = nullptr;          // the split-K partials of the F32 projections: [kSplitK][tmax][<= 257]
     __half* att_p16 = nullptr;         // the probabilities in FP16 (kAttScoreFloats halves)
     __half *k16 = nullptr, *v16 = nullptr, *q16 = nullptr;   // the prompt attention's FP16 operands
+    int kv_window = 0;         // STRATA_Q36_ATT_WINDOW: the prompt attention's cells per window (0: the whole prefix)
+    float *att_m = nullptr, *att_l = nullptr;   // the windowed path's running maximum / denominator (T x H each)
     size_t kAttScoreFloats = (size_t) 64 << 20;   // 256 MB (16 M floats when the experts' fit is close)
     // the prompt's experts on Strata's fused int8 kernels (moe_fused_iq_q36.cu, CUDA): per layer (fused_on), the rest on MMQ
     // where it has a tile, else the native grouped kernels.  use_pf: every layer's prompt chunks have one of the two, so the
@@ -1839,6 +1887,8 @@ struct Engine {
     cudaEvent_t ev_route = nullptr;
     uint8_t* stage[2] = {};
     bool stage_single = false;       // only one staging buffer fit: the stream runs one layer deep (see stream_kick)
+    bool no_staging = false;         // STRATA_Q36_NO_STAGING=1: no streamed prompt path, its room goes to the slots.
+                                     // Decided in init so the context check (#5715) counts the same floor the start pays
     cudaStream_t cst = nullptr;
     cudaEvent_t ev_copy[2] = {}, ev_used[2] = {};
     std::vector<int> stream_seq;   // the state indices a streamed forward visits, in order
@@ -2035,8 +2085,27 @@ struct Engine {
         sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
         mem_dbg("after the scores buffers");
-        k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
-        v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
+        // STRATA_Q36_ATT_WINDOW=N: the prompt attention builds its FP16 operands N cells at a time - the same k16 / v16
+        // buffers, N cells deep instead of the whole context - and folds the causal softmax over the windows with a
+        // running maximum and denominator, the online rule the decode path's 256-cell chunks already use.  A long
+        // prompt's queries no longer have to be sliced to the context (the scores of a slice are H x N, not H x ctx),
+        // so a K / V cell is read once per chunk instead of ctx / N times, and the room the mirror used to take goes to
+        // the K / V cache and the expert slots.  Off by default: the probabilities are rounded at the running scale and
+        // the window's parts are summed in another order, so the text is not bitwise the whole-context softmax's -
+        // compare by running once with the variable set and once without it.
+        if (const char* wv = std::getenv("STRATA_Q36_ATT_WINDOW"))
+            kv_window = std::max(256, std::min(4096, std::atoi(wv)));
+        const size_t kv_mirror = kv_window > 0 ? std::min((size_t) kv_window, (size_t) ctx) : (size_t) ctx;
+        k16 = dalloc_t<__half>((size_t) g.n_head_kv * kv_mirror * g.head_dim);
+        v16 = dalloc_t<__half>((size_t) g.n_head_kv * kv_mirror * g.head_dim);
+        if (kv_window > 0) {
+            att_m = dalloc((size_t) T * g.n_head);
+            att_l = dalloc((size_t) T * g.n_head);
+            std::fprintf(stderr, "strata-q36: the prompt attention reads %d cells at a time (STRATA_Q36_ATT_WINDOW): "
+                         "the FP16 operands are %.2f GiB instead of %.2f GiB\n", kv_window,
+                         (double) ((size_t) g.n_head_kv * kv_mirror * g.head_dim * 2 * 2) / (1 << 30),
+                         (double) ((size_t) g.n_head_kv * ctx * g.head_dim * 2 * 2) / (1 << 30));
+        }
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
         mem_dbg("after the fp16 K / V copies (the context's share)");
         const bool mmq_avail = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr;
@@ -2190,6 +2259,8 @@ struct Engine {
         }
         sess.resize((size_t) n_sess);
         gsets.resize((size_t) n_sess);
+        no_staging = env_on("STRATA_Q36_NO_STAGING");   // asked here, before the context check below, so the check counts
+        // the floor the start really pays: with the stream off, place_experts allocates no staging pair (see below)
         {   // the sessions' caches: said before they fail (a slot's K / V at the context, at the --kv width, for the attention
             // layers and the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
@@ -2216,7 +2287,9 @@ struct Engine {
                 std::exit(1);
             }
             if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
-                const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
+                // the fp16 K / V copy (k16 / v16 above): the whole context per token, or a fixed window's slab with
+                // STRATA_Q36_ATT_WINDOW, which is why the windowed path asks for nothing per token here
+                const size_t shared_tok = kv_window > 0 ? 0 : (size_t) g.n_head_kv * g.head_dim * 2 * 2;
                 const size_t kv_tok = kv_tok_1;
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
@@ -2230,7 +2303,8 @@ struct Engine {
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
                     {(size_t) ctx, kv_tok, shared_tok, per - kv_tok * (size_t) ctx, fr0, total_main, packed,
                      kAttScoreFloats > ((size_t) 16 << 20) ? (kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0,
-                     strata::qwen35::one_session_staging_counted(use_mmq, n_i8 > 0, use_pf, MMQ::built())
+                     (strata::qwen35::one_session_staging_counted(use_mmq, n_i8 > 0, use_pf, MMQ::built()) &&
+                      !no_staging)   // STRATA_Q36_NO_STAGING=1: no staging pair is allocated, so none is asked for here
                          ? 2 * (max_layer + kMmqTail) : 0, T * Kp * N * 4 + T * Kp * 4, peer_headroom});
                 if (f.refuse) {   // the old ending: the bare cudaMalloc line in alloc_session, or the hybrid buffers' text in place_experts
                     std::fprintf(stderr, "strata-q36: %s\n", strata::qwen35::one_session_fit_line(ctx, f).c_str());
@@ -2873,7 +2947,72 @@ struct Engine {
                                                                       rows_mode ? nullptr : (__half*) vsc[li], H, HKV, HD,
                                                                       m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
                                                                       mtab_now, rs);
-            if (T > kGemmT) {
+            if (T > kGemmT && kv_window > 0 && (int) p0 + T > kv_window) {
+                // the windowed prompt attention (STRATA_Q36_ATT_WINDOW): the FP16 operands are built kv_window cells
+                // at a time into the same k16 / v16 buffers, and the causal softmax runs over the windows with a
+                // running maximum and denominator (k_attn_window16, the online rule of k_attn_merge's chunks).  The
+                // queries are sliced to the window, not to the context, so a K / V cell is read once per chunk instead
+                // of ctx / kv_window times, and the mirror costs a window instead of the whole context.
+                const int P = (int) p0 + T;
+                const int W = kv_window;
+                const int ldw = (W + 7) / 8 * 8;
+                const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldw))));
+                const int G = H / HKV;
+                const float one = 1.0f, zero = 0.0f;
+                k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
+                k_att_reset<<<dim3((unsigned) T, (unsigned) H), HD, 0, st>>>(att, att_m, att_l, H, HD);
+                for (int w0 = 0; w0 < P; w0 += W) {
+                    const int nw = std::min(W, P - w0);
+                    if (kv_mode == KV_FP32) {
+                        k_kv_f16<<<grid1((int64_t) HKV * nw * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, nw,
+                                                                                      HD, HKV, w0);
+                    } else if (kv_mode == KV_FP16) {
+                        CK(cudaMemcpy2DAsync(k16, (size_t) nw * HD * 2, (const __half*) kc[li] + (size_t) w0 * HD,
+                                             (size_t) ctx * HD * 2, (size_t) nw * HD * 2, HKV, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaMemcpy2DAsync(v16, (size_t) nw * HD * 2, (const __half*) vc[li] + (size_t) w0 * HD,
+                                             (size_t) ctx * HD * 2, (size_t) nw * HD * 2, HKV, cudaMemcpyDeviceToDevice, st));
+                    } else if (kv_mode == KV_INT8) {
+                        k_kv_i8_f16<<<grid1((int64_t) HKV * nw * HD), kThreads, 0, st>>>((int8_t*) kc[li], (int8_t*) vc[li],
+                                                                                         ksc[li], vsc[li], k16, v16, ctx,
+                                                                                         nw, HD, HKV, w0);
+                    } else {
+                        k_kv_q4_f16<<<dim3((unsigned) (HKV * nw)), 256, 0, st>>>((int8_t*) kc[li], (int8_t*) vc[li],
+                                                                                 (__half*) ksc[li], (__half*) vsc[li],
+                                                                                 k16, v16, ctx, nw, HD, HKV, w0);
+                    }
+                    for (int t0 = 0; t0 < T; t0 += tq) {
+                        const int nt = std::min(tq, T - t0);
+                        for (int kvh = 0; kvh < HKV; ++kvh) {
+                            const __half* Kh = k16 + (size_t) kvh * nw * HD;
+                            const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * HD;
+                            float* Sh = att_s + (size_t) kvh * G * nt * ldw;
+                            if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, nw, nt, HD, &one, Kh, CUDA_R_16F,
+                                                           HD, 0, Qh, CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldw,
+                                                           (long long) nt * ldw, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                                CUBLAS_STATUS_SUCCESS) {
+                                std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                                std::exit(1);
+                            }
+                        }
+                        k_attn_window16<<<dim3((unsigned) nt, (unsigned) H), kThreads, 0, st>>>(
+                            att_s, att_p16, att + (size_t) t0 * H * HD, att_m + (size_t) t0 * H, att_l + (size_t) t0 * H,
+                            ldw, nt, nw, w0, (int) p0 + t0, H, HD, 1.0f / sqrtf((float) HD));
+                        for (int kvh = 0; kvh < HKV; ++kvh) {
+                            const __half* Vh = v16 + (size_t) kvh * nw * HD;
+                            const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldw;
+                            float* Oh = att + ((size_t) t0 * H + kvh * G) * HD;
+                            if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, nw, &one, Vh, CUDA_R_16F,
+                                                           HD, 0, Sh, CUDA_R_16F, ldw, (long long) nt * ldw, &one, Oh,
+                                                           CUDA_R_32F, H * HD, HD, G, CUBLAS_COMPUTE_32F,
+                                                           CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                                std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
+                                std::exit(1);
+                            }
+                        }
+                    }
+                }
+                k_att_norm_gate<<<(unsigned) (T * H), HD, 0, st>>>(att, gate, att_l, HD);
+            } else if (T > kGemmT) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
                 // FP16 probabilities; the queries in slices whose scores fit
@@ -4474,7 +4613,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // STRATA_Q36_NO_STAGING=1: the stream is off from the start and its staging pair's room goes to the expert slots.
     // hybrid_plan keeps the pair whenever it fits, and on a small card it fits while leaving no slot a layer at all
     // (64K on 6 GiB: the pair needs 0.89 GiB of a 0.98 GiB budget, 0 slots, while dropping it buys 9 slots a layer).
-    if (hin.streamed && env_on("STRATA_Q36_NO_STAGING")) {
+    if (hin.streamed && E.no_staging) {
         hin.streamed = false;
         E.use_pf = false;
         E.hybrid_t = E.tmax;
