@@ -1830,6 +1830,7 @@ struct Engine {
     double chk_max = 0;
     cudaEvent_t ev_route = nullptr;
     uint8_t* stage[2] = {};
+    bool stage_single = false;       // only one staging buffer fit: the stream runs one layer deep (see stream_kick)
     cudaStream_t cst = nullptr;
     cudaEvent_t ev_copy[2] = {}, ev_used[2] = {};
     std::vector<int> stream_seq;   // the state indices a streamed forward visits, in order
@@ -1987,6 +1988,28 @@ struct Engine {
             std::fprintf(stderr, "strata-q36: cuBLAS handle failed\n");
             std::exit(1);
         }
+        // The prompt attention's scores buffers (att_s fp32 + att_p16 fp16) are 256 + 128 MiB by default. On a card
+        // that cannot hold them beside the K / V cache they are worth more to the cache and to the expert slots: a
+        // smaller buffer only slices the queries into more launches (the `tq` of the scores GEMM), the softmax still
+        // runs over every cell a row sees.  STRATA_Q36_ATT_SCORES_MIB sets the fp32 scores' MiB (0: the rule below).
+        {
+            const char* sv = std::getenv("STRATA_Q36_ATT_SCORES_MIB");
+            const long long want = sv ? std::atoll(sv) : 0;
+            size_t fr = 0, tot = 0;
+            CK(cudaMemGetInfo(&fr, &tot));
+            const size_t GiB = (size_t) 1 << 30;
+            size_t floats = kAttScoreFloats;
+            if (want > 0) floats = (size_t) want * ((size_t) 1 << 20) / 4;   // MiB of fp32 scores, in floats
+            else if (fr < 2 * GiB) floats = (size_t) 16 << 20;   // 64 MiB fp32 + 32 MiB fp16
+            else if (fr < 4 * GiB) floats = (size_t) 32 << 20;   // 128 MiB + 64 MiB
+            if (floats < ((size_t) 16 << 20)) floats = (size_t) 16 << 20;   // place_experts counts 16 M floats as the floor
+            if (floats != kAttScoreFloats)
+                std::fprintf(stderr, "strata-q36: the prompt attention's scores buffer at %zu MiB fp32 + %zu MiB fp16 "
+                             "(instead of %zu + %zu): %.2f GiB free on the card%s\n", floats * 4 >> 20, floats * 2 >> 20,
+                             kAttScoreFloats * 4 >> 20, kAttScoreFloats * 2 >> 20, (double) fr / (double) GiB,
+                             want > 0 ? " (STRATA_Q36_ATT_SCORES_MIB)" : "");
+            kAttScoreFloats = floats;
+        }
         att_s = dalloc(kAttScoreFloats);
         sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
@@ -2115,7 +2138,11 @@ struct Engine {
         ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
         CK(cudaHostAlloc((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault));
         n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
-        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
+        // The split-K partials are read only by the batches that reach the split-K attention: a batch above kGemmT
+        // runs its attention as FP16 GEMMs (the `T > kGemmT` branch), so at most kGemmT rows are ever in flight here.
+        // Sizing this by the prompt chunk (64 rows) asked for 8x the buffer for nothing: at a 96K context 403 MiB
+        // instead of the 50 MiB the kernels can use, room the K / V cache and the expert slots needed.
+        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, (int64_t) kGemmT));
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
@@ -2178,6 +2205,15 @@ struct Engine {
                 if (f.refuse) {   // the old ending: the bare cudaMalloc line in alloc_session, or the hybrid buffers' text in place_experts
                     std::fprintf(stderr, "strata-q36: %s\n", strata::qwen35::one_session_fit_line(ctx, f).c_str());
                     std::exit(1);
+                } else if (f.x_gib > f.y_gib) {
+                    // #5715's check stays silent here (it only refuses when at least 1024 tokens fit), so the user saw
+                    // only "cudaMalloc(&p, n * 4) failed: out of memory" with nothing named to change.  Said, not
+                    // enforced: the start goes on exactly as before and may still make it.
+                    std::fprintf(stderr, "strata-q36: a context of %d tokens does not fit on this card: its conversation "
+                                 "memory needs %.2f GiB and only %.2f GiB is free after the model and the engine's "
+                                 "buffers. Not even 1024 tokens fit at this size: a shorter --max-context, a narrower "
+                                 "--kv (fp16 / int8 / fp4) or fewer slots (--batch) is needed to start.\n",
+                                 ctx, f.x_gib, f.y_gib);
                 }
             }
         }
@@ -3115,10 +3151,11 @@ struct Engine {
     void stream_begin(const std::vector<int>& seq) {
         stream_seq = seq;
         stream_pos = 0;
-        for (int i = 0; i < 2 && i < (int) seq.size(); ++i) stream_kick(i);
+        const int depth = stage_single ? 1 : 2;   // one buffer: nothing to prefetch beside the layer being read
+        for (int i = 0; i < depth && i < (int) seq.size(); ++i) stream_kick(i);
     }
     void stream_kick(int i) {   // the i-th layer of the sequence into staging buffer i % 2, after its last reader
-        const int b = i % 2;
+        const int b = stage_single ? 0 : i % 2;
         const Layer& L = layer_at(stream_seq[(size_t) i]);
         CK(cudaStreamWaitEvent(cst, ev_used[b], 0));
         // the experts with a VRAM slot come from it (device to device, at VRAM speed), only the others over PCIe; runs
@@ -3156,14 +3193,15 @@ struct Engine {
             std::fprintf(stderr, "strata-q36: the expert stream is out of step (layer %d)\n", li);
             std::exit(1);
         }
-        const int b = stream_pos % 2;
+        const int b = stage_single ? 0 : stream_pos % 2;
         CK(cudaStreamWaitEvent(st, ev_copy[b], 0));
         return stage[b];
     }
     void stream_done() {
-        const int b = stream_pos % 2;
+        const int b = stage_single ? 0 : stream_pos % 2;
         CK(cudaEventRecord(ev_used[b], st));
-        if (stream_pos + 2 < (int) stream_seq.size()) stream_kick(stream_pos + 2);
+        const int depth = stage_single ? 1 : 2;
+        if (stream_pos + depth < (int) stream_seq.size()) stream_kick(stream_pos + depth);
         ++stream_pos;
     }
 
@@ -4261,7 +4299,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
-    const size_t reserve = (size_t) 768 << 20;
+    // The room kept free beside the experts (the driver, the desktop, what the engine still allocates). 768 MiB is the
+    // figure for a card with room; on a small card it is more than the free memory itself, so the experts' budget came
+    // out 0 and every routed expert went to the CPU pool with no slot on the card at all.  Under 3 GiB free the
+    // mtp_only branch's 256 MiB is used; STRATA_Q36_RESERVE_MIB sets the figure directly.
+    const char* rv = std::getenv("STRATA_Q36_RESERVE_MIB");
+    const size_t reserve = rv ? ((size_t) std::atoll(rv) << 20)
+                              : (fr < ((size_t) 3 << 30) ? ((size_t) 256 << 20) : ((size_t) 768 << 20));
     const size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) (1ull << 30))
                                         : (fr > reserve ? fr - reserve : 0);
     // every expert fits once the packed Q8_0 decode copies are given back (a file a few GiB larger than the card's
@@ -4359,6 +4403,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     hin.staging_full = 2 * (max_layer + kMmqTail);
     hin.streamed = E.use_pf && E.main_hybrid;
     hin.allow_drop = std::getenv("STRATA_Q36_KEEP_STAGING") == nullptr;   // =1: the old plan, no fallback
+    hin.single_stage = std::getenv("STRATA_Q36_SINGLE_STAGE") != nullptr; // =1: one staging buffer before no stream at all
     hin.ne = ne;
     hin.slots_forced = slots;
     hin.mtp_only = mtp_only;
@@ -4368,6 +4413,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // card 0 (which increases when --peer-device enables portable pinned mappings, #6425).
     hin.headroom = E.peer_device >= 1 ? ((size_t) 192 << 20) : ((size_t) 96 << 20);
     strata::qwen35::HybridPlan plan = strata::qwen35::hybrid_plan(hin);
+    E.stage_single = plan.single_stage;
+    if (plan.single_stage)
+        std::fprintf(stderr, "strata-q36: the streamed prompt path's staging pair (%.2f GiB) does not fit the free VRAM "
+                     "(%.2f GiB): one staging buffer (%.2f GiB) is used and the stream runs one layer deep, which leaves "
+                     "the other half for the expert slots (STRATA_Q36_KEEP_STAGING=1 keeps the pair and stops)\n",
+                     (double) hin.staging_full / (1 << 30), (double) fr / (1 << 30),
+                     (double) hin.staging_full / 2 / (1 << 30));
     if (plan.dropped_staging) {
         E.use_pf = false;                 // no streamed prompt path: every batch on slots + the pool, as for a layer set with no fast prompt route
         E.hybrid_t = E.tmax;
@@ -4481,9 +4533,23 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
     if (staging) {
         bool stage_ok = true;
-        for (int b = 0; b < 2; ++b) {
+        int n_stage = E.stage_single ? 1 : 2;
+        for (int b = 0; b < n_stage; ++b) {
             const cudaError_t se = cudaMalloc((void**) &E.stage[b], max_layer + kMmqTail);
             if (se != cudaSuccess) {
+                if (hin.allow_drop && b > 0) {   // the pair did not fit, the single buffer did: stream one layer deep
+                    (void) cudaGetLastError();
+                    size_t free_b = 0, total_b = 0;
+                    cudaMemGetInfo(&free_b, &total_b);
+                    E.stage_single = true;
+                    n_stage = 1;
+                    staging = max_layer + kMmqTail;
+                    std::fprintf(stderr, "strata-q36: prompt staging (E.stage[%d]) did not fit remaining VRAM "
+                                 "(need %.1f MiB, free %.1f MiB): the stream runs one layer deep on E.stage[0] "
+                                 "(try a smaller --prefill chunk to keep the pair)\n",
+                                 b, (double) (max_layer + kMmqTail) / 1048576.0, (double) free_b / 1048576.0);
+                    break;
+                }
                 if (hin.allow_drop) {
                     (void) cudaGetLastError();
                     size_t free_b = 0, total_b = 0;
@@ -4517,7 +4583,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
         if (stage_ok) {
             CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
-            for (int b = 0; b < 2; ++b) {
+            for (int b = 0; b < n_stage; ++b) {
                 CK(cudaMemset(E.stage[b], 0, max_layer + kMmqTail));
                 CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&E.ev_used[b], cudaEventDisableTiming));

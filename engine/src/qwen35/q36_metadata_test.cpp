@@ -272,7 +272,8 @@ int main() {
 
     // 11. #6425 E.stage[1] OOM sizing gap (Mark-1982 Q8_0 1.74 GiB free, 816 MiB x 2 staging + 128 MiB outputs):
     // without headroom (22 MiB slack) hybrid_plan kept staging and died in cudaMalloc(E.stage[1]);
-    // with peer headroom (192 MiB) hybrid_plan drops staging cleanly instead of crashing.
+    // with peer headroom (192 MiB) hybrid_plan keeps ONE staging buffer (the stream one layer deep) when the pair
+    // does not fit, and drops staging only when one buffer does not fit either.
     {
         constexpr size_t MiB = (size_t) 1 << 20;
         strata::qwen35::HybridIn in;
@@ -289,6 +290,13 @@ int main() {
         const strata::qwen35::HybridPlan p = strata::qwen35::hybrid_plan(in);
         check(p.fits && p.dropped_staging && p.staging == 0,
               "#6425 Q8_0 1.74 GiB free with 192 MiB headroom drops staging instead of OOMing on E.stage[1]");
+        // STRATA_Q36_SINGLE_STAGE=1 keeps the streamed prompt path on ONE staging buffer there (the slots give that
+        // half of the pair back, so it is asked for, never automatic).
+        in.single_stage = true;
+        const strata::qwen35::HybridPlan p1 = strata::qwen35::hybrid_plan(in);
+        check(p1.fits && p1.single_stage && !p1.dropped_staging && p1.staging == in.staging_full / 2,
+              "#6425 Q8_0 with STRATA_Q36_SINGLE_STAGE=1 keeps one staging buffer instead of dropping the stream");
+        in.single_stage = false;
         // With --prefill 1024 (~408 MiB more free VRAM -> ~2190 MiB free), staging + outputs + headroom fits cleanly.
         in.fr = 2190 * MiB;
         in.outputs = 64 * MiB + 32 * 1024;

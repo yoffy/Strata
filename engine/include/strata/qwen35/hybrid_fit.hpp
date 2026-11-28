@@ -27,6 +27,9 @@ struct HybridIn {
     size_t staging_full = 0; // 2 x (the largest layer's experts + tail): the staging pair of the streamed prompt path
     bool streamed = false;   // the streamed prompt path would run (use_pf) with the main layers hybrid
     bool allow_drop = true;  // the fallback without the staging pair may be taken (STRATA_Q36_KEEP_STAGING=1: no)
+    bool single_stage = false;   // STRATA_Q36_SINGLE_STAGE=1: when the pair does not fit, try ONE staging buffer
+                                 // before dropping the stream.  It keeps streamed prompts but spends the VRAM the
+                                 // slots would have, so it is never the automatic choice.
     int64_t ne = 0;          // experts per layer
     int slots_forced = 0;    // --expert-slots (0: from the budget)
     bool mtp_only = false;   // the main layers all in VRAM, only the MTP block hybrid
@@ -38,6 +41,9 @@ struct HybridIn {
 struct HybridPlan {
     bool fits = false;
     bool dropped_staging = false;   // the plan that fits is the one without the staging pair
+    bool single_stage = false;      // ... or the one with ONE staging buffer: the stream is not double-buffered, the
+                                    // next layer's copy starts after the current layer is read (slower prompts than
+                                    // the pair, faster than no stream at all, and half the VRAM)
     int S = 0;                      // experts per layer in VRAM
     size_t staging = 0;
     size_t need = 0;                // VRAM the hybrid buffers and slots take
@@ -63,11 +69,20 @@ inline HybridPlan hybrid_plan_with(const HybridIn& in, size_t staging) {
     return p;
 }
 
-/// The plan place_experts runs: with the staging pair when the streamed prompt path is on; when that does not fit, without it (and without the streamed path).
+/// The plan place_experts runs: with the staging pair when the streamed prompt path is on; when that does not fit, without
+/// it (and without the streamed path).  STRATA_Q36_SINGLE_STAGE=1 (HybridIn::single_stage) tries ONE staging buffer between
+/// the two: streamed prompts stay, the slots give the other half of the staging pair back.
 inline HybridPlan hybrid_plan(const HybridIn& in) {
     const size_t staging = in.streamed ? in.staging_full : 0;
     HybridPlan p = hybrid_plan_with(in, staging);
     if (!p.fits && staging > 0 && in.allow_drop) {
+        if (in.single_stage) {
+            HybridPlan one = hybrid_plan_with(in, staging / 2);
+            if (one.fits) {
+                one.single_stage = true;
+                return one;
+            }
+        }
         HybridPlan q = hybrid_plan_with(in, 0);
         if (q.fits) {
             q.dropped_staging = true;
