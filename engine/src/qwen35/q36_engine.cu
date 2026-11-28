@@ -1970,6 +1970,16 @@ struct Engine {
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        // STRATA_Q36_MEM_DEBUG=1: where the card goes before the sessions are allocated.  The engine's own line accounts
+        // for the weights ("4.40 GiB on the GPU") and nothing else, and a small card's start ended in a bare cudaMalloc.
+        auto mem_dbg = [&](const char* where) {
+            if (std::getenv("STRATA_Q36_MEM_DEBUG") == nullptr) return;
+            size_t f = 0, t = 0;
+            if (cudaMemGetInfo(&f, &t) == cudaSuccess)
+                std::fprintf(stderr, "strata-q36: mem: %s: %.2f GiB free of %.2f\n", where,
+                             (double) f / (double) (1 << 30), (double) t / (double) (1 << 30));
+        };
+        mem_dbg("after the weights, before the engine's buffers");
         x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
         qkv = dalloc(T * C); hc = dalloc(T * C); z = dalloc(T * g.ssm_value_dim);
         alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads); gdn_y = dalloc(T * g.ssm_value_dim);
@@ -1984,10 +1994,12 @@ struct Engine {
         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
         x16 = dalloc_t<__half>(T * (size_t) max_in);
+        mem_dbg("after the chunk's buffers");
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, st) != CUBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "strata-q36: cuBLAS handle failed\n");
             std::exit(1);
         }
+        mem_dbg("after the cuBLAS handle");
         // The prompt attention's scores buffers (att_s fp32 + att_p16 fp16) are 256 + 128 MiB by default. On a card
         // that cannot hold them beside the K / V cache they are worth more to the cache and to the expert slots: a
         // smaller buffer only slices the queries into more launches (the `tq` of the scores GEMM), the softmax still
@@ -2000,9 +2012,10 @@ struct Engine {
             const size_t GiB = (size_t) 1 << 30;
             size_t floats = kAttScoreFloats;
             if (want > 0) floats = (size_t) want * ((size_t) 1 << 20) / 4;   // MiB of fp32 scores, in floats
+            else if (fr < 1 * GiB) floats = (size_t) 8 << 20;    // 32 MiB fp32 + 16 MiB fp16
             else if (fr < 2 * GiB) floats = (size_t) 16 << 20;   // 64 MiB fp32 + 32 MiB fp16
             else if (fr < 4 * GiB) floats = (size_t) 32 << 20;   // 128 MiB + 64 MiB
-            if (floats < ((size_t) 16 << 20)) floats = (size_t) 16 << 20;   // place_experts counts 16 M floats as the floor
+            if (floats < ((size_t) 8 << 20)) floats = (size_t) 8 << 20;   // 8 M floats: 256 query rows per slice at a 2048-cell prompt
             if (floats != kAttScoreFloats)
                 std::fprintf(stderr, "strata-q36: the prompt attention's scores buffer at %zu MiB fp32 + %zu MiB fp16 "
                              "(instead of %zu + %zu): %.2f GiB free on the card%s\n", floats * 4 >> 20, floats * 2 >> 20,
@@ -2013,9 +2026,11 @@ struct Engine {
         att_s = dalloc(kAttScoreFloats);
         sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
+        mem_dbg("after the scores buffers");
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
+        mem_dbg("after the fp16 K / V copies (the context's share)");
         const bool mmq_avail = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
@@ -2146,6 +2161,7 @@ struct Engine {
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
+        mem_dbg("after the attention partials (the context's share)");
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
@@ -2175,6 +2191,12 @@ struct Engine {
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
+            if (n_sess == 1 && std::getenv("STRATA_Q36_MEM_DEBUG") != nullptr)
+                std::fprintf(stderr, "strata-q36: mem: one session at %d cells needs %.2f GiB (K / V %.2f GiB + state "
+                             "%.2f GiB); %.2f GiB free before it\n", ctx, (double) per / (double) (1 << 30),
+                             (double) ((double) kv_tok_1 * (double) ctx / (double) (1 << 30)),
+                             (double) (per - kv_tok_1 * (size_t) ctx) / (double) (1 << 30),
+                             (double) fr0 / (double) (1 << 30));
             if (n_sess > 1)
                 std::fprintf(stderr, "strata-q36: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
                              "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
@@ -4316,7 +4338,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (const auto& pk : m.packed) packed_bytes += std::get<2>(pk);
     size_t main_need = 0;   // the main layers' experts (the MTP block's can go to the CPU, see below)
     for (Layer& L : m.layers) main_need += L.stride * (size_t) ne + kMmqTail;
-    const size_t slack = ((size_t) 512 << 20) + (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6;   // reserve + scores
+    const size_t att_extra = E.kAttScoreFloats > ((size_t) 16 << 20)      // what shrinking the scores buffer to its
+                             ? (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0;   // 16 M float floor gives back
+    const size_t slack = ((size_t) 512 << 20) + att_extra;   // reserve + scores
     const bool mtp_cpu_ok = m.has_mtp && std::getenv("STRATA_Q36_NO_MTP_CPU") == nullptr;
     if (slots <= 0 && vram_gib < 0 && total > budget && packed_bytes > 0 &&
         (total <= budget + packed_bytes || (mtp_cpu_ok && main_need <= budget + packed_bytes + slack)) &&
@@ -4343,13 +4367,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (Layer& L : m.layers) total_main += L.stride * (size_t) ne + kMmqTail;
     bool mtp_only = false;
     if (slots <= 0 && vram_gib < 0 && m.has_mtp && total > budget2 && std::getenv("STRATA_Q36_NO_MTP_CPU") == nullptr) {
-        const size_t att_save = (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6;   // att_s (4 B) + att_p16 (2 B)
+        const size_t att_save = att_extra;   // att_s (4 B) + att_p16 (2 B), above the 16 M float floor
         const size_t small_reserve = (size_t) 256 << 20;
         const size_t room = fr + att_save > small_reserve ? fr + att_save - small_reserve : 0;
         if (total_main + ((size_t) 64 << 20) <= budget2) {
             mtp_only = true;
         } else if (total_main + ((size_t) 64 << 20) <= room) {
-            E.shrink_att((size_t) 16 << 20);
+            if (E.kAttScoreFloats > ((size_t) 16 << 20)) E.shrink_att((size_t) 16 << 20);   // never grow it
             CK(cudaMemGetInfo(&fr, &tot));
             budget2 = fr > small_reserve ? fr - small_reserve : 0;
             mtp_only = total_main + ((size_t) 64 << 20) <= budget2;
@@ -5576,9 +5600,10 @@ int strata::qwen35::run(int argc, char** argv) {
                 }
         } else if (!fits) {
             // the hybrid mode: 2048 (a chunk streams every layer's experts over PCIe once); a small card, where the chunk's buffers
-            // would take the slots' room, falls back to less
+            // would take the slots' room, falls back to less.  Under 1.5 GiB free the chunk's own buffers are what the K / V
+            // cache and the recurrent state are missing, so it goes to the 256 floor (the engine's smallest chunk).
             const double fr_gib = (double) fr / GiB;
-            chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
+            chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : fr_gib >= 1.5 ? 512 : 256;
         }
         if (const char* cv = std::getenv("STRATA_Q36_CHUNK")) chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
         if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
