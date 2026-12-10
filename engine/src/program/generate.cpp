@@ -10132,6 +10132,63 @@ int main(int argc, char** argv) {
                 reserve_adapted = true;
             }
         }
+        // A GIVEN RESERVE IS KEEN ON ITS OWN: the block above prices the prompt path's own buffers by LOWERING the
+        // reserve, so it never runs when the operator gave one - and nothing else priced them either.  Measured on a
+        // 6 GB card (--vram-reserve-mib 1500, 0.1.77): the cache left the reserve whole (1499 MiB free after it), the
+        // cache could lend no chunk (the ring's bytes put even 256 tokens past the 128-slot keep), the path allocated
+        // its own buffers after the cache, and the first request started with 329 MiB free: the reserve was gone and
+        // the engine's own line said it ("1098 MiB were taken since (priced: 0 MiB)").  A reserve given on the command
+        // line is what the operator asked to find free - for the GPU picture reader, for the display - so price the
+        // buffers and the late allocations HERE and shrink the cache to keep it, never the reserve.  When even the
+        // smallest chunk beside the smallest cache does not fit, say so plainly instead of letting the first prompt
+        // eat the reserve.
+        if (auto_cache && pf_borrow && o.vram_reserve_given && !multi_gpu && stages.empty() && !profile.empty() &&
+            std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+            // can the cache lend ANY chunk serve's scan would take (the operator's chunk down to 256, the 128-slot
+            // keep, the loan priced by bytes_needed exactly as part_slots does)?  `min_slots` under-counts it: the
+            // ring's bytes ride in bytes_needed, and a cache over min_slots still lends nothing (the 6 GB case).
+            auto lendable = [&](int64_t c) {
+                const int64_t k = ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr) + blob - 1) / blob;
+                return k > 0 && k + g_lend_keep <= o.expert_cache;
+            };
+            const int64_t top = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
+            bool any_lend = false;
+            for (int64_t c = top; c >= 256; c /= 2)
+                if (lendable(c)) { any_lend = true; break; }
+            if (!any_lend) {
+                constexpr int64_t kKeptFloorMib = 100;   // the verify arena and the cuBLAS workspace beside the late allocations
+                const int64_t late = strata::qwen_defaults_026() ? 0 : (int64_t) strata::core::kLateAllocMib;
+                int64_t pick_chunk = 0, pick_slots = 0, pick_own = 0;
+                for (const int64_t c : {(int64_t) 4096, (int64_t) 2048, (int64_t) 1024, (int64_t) 512, (int64_t) 256}) {
+                    if (c > top) continue;
+                    const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
+                    const int64_t room = (int64_t) free_b - mtp_bind - pipe_first -
+                                         ((((int64_t) o.vram_reserve_mib + own + late + kKeptFloorMib) << 20));
+                    const int64_t s = room > 0 ? std::min<int64_t>(room / blob, (int64_t) profile.size()) : 0;
+                    if (s >= 64 || (s >= 1 && pick_slots < 64)) { pick_chunk = c; pick_slots = s; pick_own = own; }
+                    if (s >= 64) break;
+                }
+                if (pick_slots >= 1) {
+                    std::fprintf(stderr, "strata generate: the %d MiB reserve is kept: the cache cannot lend the prompt path its buffers, so the prompt path "
+                                         "keeps its own (%lld MiB for %lld-token chunks) and the cache gives way to %lld slots (%lld MiB): more is read from "
+                                         "RAM and the SSD, expect it to be slower (--vram-reserve-mib %d)\n",
+                                 o.vram_reserve_mib, (long long) pick_own, (long long) pick_chunk, (long long) pick_slots,
+                                 (long long) ((pick_slots * blob) >> 20), o.vram_reserve_mib);
+                    o.expert_cache = (int) pick_slots;
+                    o.no_prefill_borrow = true;
+                    pf_borrow = false;
+                    o.prefill_auto = false;
+                    o.prefill_chunk = pick_chunk;
+                } else {
+                    std::fprintf(stderr, "strata generate: the %d MiB reserve leaves no room on this card for the prompt path's buffers (%lld MiB at the "
+                                         "smallest chunk) beside a working cache: the first prompt would take the reserve. Lower --vram-reserve-mib, or "
+                                         "make room (--max-context, --kv-resident, STRATA_HC_Q8=0)\n",
+                                 o.vram_reserve_mib,
+                                 (long long) (((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, 256, srcp != nullptr) >> 20) + 64 +
+                                              (strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib) + 100));
+                }
+            }
+        }
         // SHORT OF VRAM: THE OUTPUT HEAD ON THE HOST, LAST.  When every step above left the cache no slot (4 requests at 128K on an 8 GB card: the sessions and the weights
         // leave 0.63 GiB after the head, and the cache needs 543 MiB beside a reserve), the head (0.41 GiB) moves to mapped pinned host memory and every logits row reads it
         // over PCIe: decode is about 3x slower (12.7 against 36.1 tok/s per user, 2 requests on a 12 GB mimic), but the start works.  Only a card that would otherwise
@@ -13893,6 +13950,10 @@ int main(int argc, char** argv) {
             // headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs then
             // failed to launch on gfx1201 and the prompt hung).  `bytes_needed` is the same count `init` makes.
             const int64_t kHeadroom = (o.prefill_chunk <= 512 ? 128ll : 512ll) << 20;   // (a 512-token chunk or less is the tight-card path: its buffers are priced with a floor of their own)
+            // a reserve given on the command line is not headroom: the step-down used to fit the buffers into the free
+            // memory WITHOUT the reserve (6 GB, --vram-reserve-mib 1500: 2048-token buffers into 1499 MiB free, the
+            // first request then started with 329 MiB - the reserve, spent on the buffers the sizing had not priced).
+            int64_t reserve_floor = o.vram_reserve_given ? ((int64_t) o.vram_reserve_mib << 20) : 0;
             auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
                 for (size_t i = 0; i <= stages.size(); ++i) {
                     const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
@@ -13902,7 +13963,7 @@ int main(int argc, char** argv) {
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
                     const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
-                    if (need + kHeadroom > (int64_t) fb) {
+                    if (need + kHeadroom > (int64_t) fb - reserve_floor) {
                         dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
                         return false;
                     }
@@ -13930,6 +13991,19 @@ int main(int argc, char** argv) {
                     int d2 = 0;
                     int64_t n2 = 0, f2 = 0;
                     if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
+                }
+                if (c == 0 && reserve_floor > 0) {
+                    // nothing fits without touching the reserve: keep the start (the buffers take part of the
+                    // reserve, as before this check) and say what to change to keep the reserve whole.
+                    std::fprintf(stderr, "strata serve: no prompt chunk fits beside the %d MiB reserve: the prompt path's buffers will use part of it; "
+                                         "a smaller --vram-reserve-mib, a smaller --prefill N, or less context keeps the reserve free\n",
+                                 o.vram_reserve_mib);
+                    reserve_floor = 0;
+                    for (const int64_t s : kStepChunks) {
+                        int d2 = 0;
+                        int64_t n2 = 0, f2 = 0;
+                        if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
+                    }
                 }
                 if (c > 0) {
                     std::fprintf(stderr, "strata serve: a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
@@ -17668,8 +17742,16 @@ int main(int argc, char** argv) {
                 cudaMemGetInfo(&fb, &tb);
                 const int64_t mapped = cd.c->mapped_bytes();
                 if ((int64_t) fb < want_free) {
+                    // The floor keeps the prompt path's loan alive at a 256-token chunk.  A path that laid out NO
+                    // loan (it owns its buffers - the small-card path the start-up sizing chose) needs no loan
+                    // room at all: the cache can go to a token floor and every expert becomes a CPU miss, which
+                    // is what a shrink costs anyway.  (6 GB, --vram-reserve-mib 1500: the 128-slot keep held
+                    // 313 MiB the GPU picture reader needed, and the shrink stopped at "a cache keeps its smallest
+                    // size" 95 MiB short of the reader.)
+                    const bool loan_laid = cd.part != nullptr && cd.part->first >= 0;
+                    const int64_t keep_slots = loan_laid ? g_lend_keep : 16;
                     const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(),
-                        g_lend_keep + (cd.part != nullptr && cd.part->first >= 0 ? part_slots(*cd.part, 256) : 0));
+                        keep_slots + (loan_laid ? part_slots(*cd.part, 256) : 0));
                     const int64_t floor_b = cd.c->bytes_of(floor_slots);
                     int64_t keep = mapped - (want_free - (int64_t) fb);
                     if (keep < floor_b) {
